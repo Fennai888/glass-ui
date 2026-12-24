@@ -76,24 +76,31 @@ bool ClangeMeMod::unload() {
 #include <sys/mman.h>
 #include <unistd.h>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <pl/memory/Hook.hpp>
 
-// Probe for Minecraft 1.26.71.1 arm64 only
+// Draw-call finder for Minecraft 1.26.71.1 arm64 only
 namespace {
 using SwapFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
-using RenderFn = uintptr_t (*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t,
-                               uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 SwapFn origSwap = nullptr;
-RenderFn origSingle = nullptr, origSlots = nullptr;
-std::atomic<int> seenSingle{0}, seenSlots{0};
+decltype(&::glDrawArrays) oArrays = nullptr;
+decltype(&::glDrawElements) oElements = nullptr;
+decltype(&::glDrawArraysInstanced) oArraysI = nullptr;
+decltype(&::glDrawElementsInstanced) oElementsI = nullptr;
 void* gles = nullptr;
-bool tried = false, patched = false;
+bool patched = false;
+std::atomic<int> count{0}, total{0}, step{1};
 template <class T> T gl(const char* n) { return reinterpret_cast<T>(dlsym(gles, n)); }
 
-#define ARGS uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f, uintptr_t g, uintptr_t h
-uintptr_t mySingle(ARGS) { seenSingle = 30; return origSingle(a, b, c, d, e, f, g, h); }
-uintptr_t mySlots(ARGS) { seenSlots = 30; return origSlots(a, b, c, d, e, f, g, h); }
+bool skip() {
+    int i = count++;
+    return total > 0 && i == total - step;
+}
+void GL_APIENTRY myArrays(GLenum m, GLint f, GLsizei n) { if (!skip()) oArrays(m, f, n); }
+void GL_APIENTRY myElements(GLenum m, GLsizei n, GLenum t, const void* p) { if (!skip()) oElements(m, n, t, p); }
+void GL_APIENTRY myArraysI(GLenum m, GLint f, GLsizei n, GLsizei c) { if (!skip()) oArraysI(m, f, n, c); }
+void GL_APIENTRY myElementsI(GLenum m, GLsizei n, GLenum t, const void* p, GLsizei c) { if (!skip()) oElementsI(m, n, t, p, c); }
 
 int findGame(dl_phdr_info* info, size_t, void* out) {
     if (!info->dlpi_name || !std::strstr(info->dlpi_name, "libminecraftpe.so")) return 0;
@@ -101,35 +108,44 @@ int findGame(dl_phdr_info* info, size_t, void* out) {
     return 1;
 }
 
-bool swapSlot(uintptr_t base, uintptr_t slotRva, uintptr_t funcRva, RenderFn mine, RenderFn* orig) {
-    auto* slot = reinterpret_cast<uintptr_t*>(base + slotRva);
-    if (*slot != base + funcRva) return false;
+template <class T> void swapPointer(uintptr_t at, T mine, T* orig) {
+    auto* slot = reinterpret_cast<T*>(at);
+    if (!*slot) return;
     const uintptr_t page = sysconf(_SC_PAGESIZE);
-    void* start = reinterpret_cast<void*>(reinterpret_cast<uintptr_t>(slot) & ~(page - 1));
-    if (mprotect(start, page, PROT_READ | PROT_WRITE) != 0) return false;
-    *orig = reinterpret_cast<RenderFn>(*slot);
-    *slot = reinterpret_cast<uintptr_t>(mine);
-    mprotect(start, page, PROT_READ);
-    return true;
+    if (mprotect(reinterpret_cast<void*>(at & ~(page - 1)), page, PROT_READ | PROT_WRITE) != 0) return;
+    *orig = *slot;
+    *slot = mine;
 }
 
 void patchGame() {
     uintptr_t base = 0;
     if (!dl_iterate_phdr(findGame, &base)) return;
-    tried = true;
-    bool a = swapSlot(base, 0x13a89f50 + 17 * 8, 0x8dea7d0, mySingle, &origSingle);
-    bool b = swapSlot(base, 0x13a8a008 + 17 * 8, 0x8deb2b8, mySlots, &origSlots);
-    patched = a && b;
+    swapPointer(base + 0x14096590, &myArrays, &oArrays);
+    swapPointer(base + 0x14096768, &myElements, &oElements);
+    swapPointer(base + 0x14415a80, &myArraysI, &oArraysI);
+    swapPointer(base + 0x14415a78, &myElementsI, &oElementsI);
+    patched = oElements || oElementsI;
 }
 
-void box(int x, float r, float g, float b) {
-    gl<decltype(&glScissor)>("glScissor")(x, 300, 120, 120);
+void box(int x, int y, float r, float g, float b) {
+    gl<decltype(&glScissor)>("glScissor")(x, y, 40, 40);
     gl<decltype(&glClearColor)>("glClearColor")(r, g, b, 1);
     gl<decltype(&glClear)>("glClear")(GL_COLOR_BUFFER_BIT);
 }
 
 EGLBoolean mySwap(EGLDisplay d, EGLSurface s) {
-    if (!tried) patchGame();
+    static int frames = 0;
+    if (!patched && ++frames > 120) { patchGame(); frames = 0; }
+
+    // Move to the next draw call every 2 seconds (1..60, counted from the end)
+    using Clock = std::chrono::steady_clock;
+    static auto last = Clock::now();
+    if (Clock::now() - last > std::chrono::seconds(2)) {
+        step = step % 60 + 1;
+        last = Clock::now();
+    }
+    total = count.exchange(0);
+
     GLboolean on = gl<decltype(&glIsEnabled)>("glIsEnabled")(GL_SCISSOR_TEST);
     GLint sc[4], fb;
     GLfloat col[4];
@@ -141,9 +157,10 @@ EGLBoolean mySwap(EGLDisplay d, EGLSurface s) {
     bind(GL_DRAW_FRAMEBUFFER, 0);
     gl<decltype(&glEnable)>("glEnable")(GL_SCISSOR_TEST);
 
-    box(200, patched ? 1.f : 0.f, patched ? 1.f : 0.f, patched ? 1.f : 0.f);  // white = patched
-    if (seenSingle > 0) { seenSingle--; box(340, 1, 0, 0); }                 // red
-    if (seenSlots > 0) { seenSlots--; box(480, 0, 1, 0); }                   // green
+    // Red = tens, white = ones. A purple box means no draw call was caught.
+    if (total == 0) box(200, 500, 1, 0, 1);
+    for (int i = 0; i < step / 10; i++) box(200 + i * 50, 450, 1, 0, 0);
+    for (int i = 0; i < step % 10; i++) box(200 + i * 50, 390, 1, 1, 1);
 
     gl<decltype(&glScissor)>("glScissor")(sc[0], sc[1], sc[2], sc[3]);
     gl<decltype(&glClearColor)>("glClearColor")(col[0], col[1], col[2], col[3]);
