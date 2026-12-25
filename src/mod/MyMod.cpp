@@ -178,3 +178,4 @@ __attribute__((constructor)) void installSwapHook() {
                          reinterpret_cast<void**>(&origSwap));
 }
 }
+
