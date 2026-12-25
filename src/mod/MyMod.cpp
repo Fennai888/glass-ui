@@ -82,7 +82,7 @@ using SwapFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
 SwapFn origSwap = nullptr;
 void* gles = nullptr;
 bool patched = false;
-std::atomic<int> count{0}, total{0}, step{1};
+std::atomic<int> count{0}, total{0}, step{115};
 template <class T> T gl(const char* n) { return reinterpret_cast<T>(dlsym(gles, n)); }
 
 thread_local int depth = 0;
@@ -138,11 +138,11 @@ EGLBoolean mySwap(EGLDisplay d, EGLSurface s) {
     static int frames = 0;
     if (!patched && ++frames > 120) hookDraws();
 
-    // Move to the next draw call every 2 seconds (1..120, counted from the end)
+    // Move to the next draw call every 2 seconds (115..160, counted from the end)
     using Clock = std::chrono::steady_clock;
     static auto last = Clock::now();
     if (Clock::now() - last > std::chrono::seconds(2)) {
-        step = step % 120 + 1;
+        step = step >= 160 ? 115 : step + 1;
         last = Clock::now();
     }
     total = count.exchange(0);
