@@ -72,59 +72,60 @@ bool ClangeMeMod::unload() {
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
-#include <link.h>
-#include <sys/mman.h>
-#include <unistd.h>
 #include <atomic>
 #include <chrono>
-#include <cstring>
 #include <pl/memory/Hook.hpp>
 
 // Draw-call finder for Minecraft 1.26.71.1 arm64 only
 namespace {
 using SwapFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
 SwapFn origSwap = nullptr;
-decltype(&::glDrawArrays) oArrays = nullptr;
-decltype(&::glDrawElements) oElements = nullptr;
-decltype(&::glDrawArraysInstanced) oArraysI = nullptr;
-decltype(&::glDrawElementsInstanced) oElementsI = nullptr;
 void* gles = nullptr;
 bool patched = false;
 std::atomic<int> count{0}, total{0}, step{1};
 template <class T> T gl(const char* n) { return reinterpret_cast<T>(dlsym(gles, n)); }
 
+thread_local int depth = 0;
+
 bool skip() {
+    if (depth) return false;  // already counted by an outer wrapper
     int i = count++;
     return total > 0 && i == total - step;
 }
-void GL_APIENTRY myArrays(GLenum m, GLint f, GLsizei n) { if (!skip()) oArrays(m, f, n); }
-void GL_APIENTRY myElements(GLenum m, GLsizei n, GLenum t, const void* p) { if (!skip()) oElements(m, n, t, p); }
-void GL_APIENTRY myArraysI(GLenum m, GLint f, GLsizei n, GLsizei c) { if (!skip()) oArraysI(m, f, n, c); }
-void GL_APIENTRY myElementsI(GLenum m, GLsizei n, GLenum t, const void* p, GLsizei c) { if (!skip()) oElementsI(m, n, t, p, c); }
 
-int findGame(dl_phdr_info* info, size_t, void* out) {
-    if (!info->dlpi_name || !std::strstr(info->dlpi_name, "libminecraftpe.so")) return 0;
-    *static_cast<uintptr_t*>(out) = info->dlpi_addr;
-    return 1;
+#define DRAW_HOOK(NAME, PARAMS, ARGS)                       \
+    template <int N> struct H_##NAME {                      \
+        static inline void(*orig) PARAMS = nullptr;         \
+        static void mine PARAMS {                           \
+            if (skip()) return;                             \
+            depth++; orig ARGS; depth--;                    \
+        }                                                   \
+    };
+DRAW_HOOK(Arrays, (GLenum m, GLint f, GLsizei n), (m, f, n))
+DRAW_HOOK(Elements, (GLenum m, GLsizei n, GLenum t, const void* p), (m, n, t, p))
+DRAW_HOOK(ArraysI, (GLenum m, GLint f, GLsizei n, GLsizei c), (m, f, n, c))
+DRAW_HOOK(ElementsI, (GLenum m, GLsizei n, GLenum t, const void* p, GLsizei c), (m, n, t, p, c))
+
+template <template <int> class H> void hookBoth(void* egl, const char* name) {
+    void* first = dlsym(gles, name);
+    void* second = nullptr;
+    using GetProc = void* (*)(const char*);
+    if (auto get = reinterpret_cast<GetProc>(dlsym(egl, "eglGetProcAddress"))) second = get(name);
+    if (first)
+        pl::memory::hook(first, reinterpret_cast<void*>(&H<0>::mine),
+                         reinterpret_cast<void**>(&H<0>::orig));
+    if (second && second != first)
+        pl::memory::hook(second, reinterpret_cast<void*>(&H<1>::mine),
+                         reinterpret_cast<void**>(&H<1>::orig));
 }
 
-template <class T> void swapPointer(uintptr_t at, T mine, T* orig) {
-    auto* slot = reinterpret_cast<T*>(at);
-    if (!*slot) return;
-    const uintptr_t page = sysconf(_SC_PAGESIZE);
-    if (mprotect(reinterpret_cast<void*>(at & ~(page - 1)), page, PROT_READ | PROT_WRITE) != 0) return;
-    *orig = *slot;
-    *slot = mine;
-}
-
-void patchGame() {
-    uintptr_t base = 0;
-    if (!dl_iterate_phdr(findGame, &base)) return;
-    swapPointer(base + 0x14096590, &myArrays, &oArrays);
-    swapPointer(base + 0x14096768, &myElements, &oElements);
-    swapPointer(base + 0x14415a80, &myArraysI, &oArraysI);
-    swapPointer(base + 0x14415a78, &myElementsI, &oElementsI);
-    patched = oElements || oElementsI;
+void hookDraws() {
+    void* egl = dlopen("libEGL.so", RTLD_NOW);
+    hookBoth<H_Arrays>(egl, "glDrawArrays");
+    hookBoth<H_Elements>(egl, "glDrawElements");
+    hookBoth<H_ArraysI>(egl, "glDrawArraysInstanced");
+    hookBoth<H_ElementsI>(egl, "glDrawElementsInstanced");
+    patched = true;
 }
 
 void box(int x, int y, float r, float g, float b) {
@@ -135,13 +136,13 @@ void box(int x, int y, float r, float g, float b) {
 
 EGLBoolean mySwap(EGLDisplay d, EGLSurface s) {
     static int frames = 0;
-    if (!patched && ++frames > 120) { patchGame(); frames = 0; }
+    if (!patched && ++frames > 120) hookDraws();
 
-    // Move to the next draw call every 2 seconds (1..60, counted from the end)
+    // Move to the next draw call every 2 seconds (1..120, counted from the end)
     using Clock = std::chrono::steady_clock;
     static auto last = Clock::now();
     if (Clock::now() - last > std::chrono::seconds(2)) {
-        step = step % 60 + 1;
+        step = step % 120 + 1;
         last = Clock::now();
     }
     total = count.exchange(0);
@@ -156,6 +157,10 @@ EGLBoolean mySwap(EGLDisplay d, EGLSurface s) {
     auto bind = gl<decltype(&glBindFramebuffer)>("glBindFramebuffer");
     bind(GL_DRAW_FRAMEBUFFER, 0);
     gl<decltype(&glEnable)>("glEnable")(GL_SCISSOR_TEST);
+
+    // Total draws per frame: yellow = hundreds, blue = tens
+    for (int i = 0; i < total / 100 && i < 20; i++) box(200 + i * 50, 620, 1, 1, 0);
+    for (int i = 0; i < total / 10 % 10; i++) box(200 + i * 50, 560, 0, 0.4f, 1);
 
     // Red = tens, white = ones. A purple box means no draw call was caught.
     if (total == 0) box(200, 500, 1, 0, 1);
@@ -178,4 +183,3 @@ __attribute__((constructor)) void installSwapHook() {
                          reinterpret_cast<void**>(&origSwap));
 }
 }
-
